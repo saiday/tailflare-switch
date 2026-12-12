@@ -38,60 +38,6 @@ The current VPN is disconnected before the other one is started. The command ret
 
 Exit codes: `0` switched, `1` not switched, `2` wrong arguments.
 
-## Scenarios
-
-### Reach a machine on your tailnet, then go back to WARP
-
-```console
-$ tailflare-switch
-Switching to Tailscale...
-Connected: Tailscale
-$ ssh my-server
-...
-$ tailflare-switch
-Switching to WARP...
-Connected: WARP
-```
-
-Or in one line, where `ssh` only runs if the switch succeeded:
-
-```sh
-tailflare-switch && ssh my-server
-```
-
-### Check which one is on
-
-```console
-$ tailflare-switch status
-Tailscale  Stopped
-WARP       Connected
-```
-
-The states are the CLIs' own words, with two additions: `Offline` means Tailscale is running but not confirmed by its coordination server, and `unavailable` means the service did not answer.
-
-### The other VPN cannot connect
-
-Each step has 30 seconds. If the new VPN is not connected by then, it is turned off and the previous one is restored:
-
-```console
-$ tailflare-switch
-Switching to WARP...
-tailflare-switch: WARP did not connect (state: Connecting). Back on Tailscale.
-```
-
-### The other VPN is signed out or not running
-
-The switch is refused and the current connection stays up:
-
-```console
-$ tailflare-switch
-tailflare-switch: Tailscale is not ready (state: NeedsLogin). Open its app, check it is running and signed in, then retry. Nothing was changed.
-```
-
-### You are connected to this Mac over SSH
-
-If that session runs through the VPN being switched off, it drops, and the switch may stop halfway. Run the command on the Mac itself.
-
 ## Test
 
 ```sh
