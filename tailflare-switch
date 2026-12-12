@@ -1,0 +1,132 @@
+#!/bin/bash
+#
+# Toggle macOS between Tailscale and Cloudflare WARP, one connected at a time.
+
+set -u
+
+TIMEOUT=30 # seconds to wait for either service to reach a state
+
+usage() {
+  cat <<'USAGE'
+Usage: tailflare-switch [status]
+
+  (no argument)  Switch to the other VPN: Tailscale -> WARP, WARP -> Tailscale.
+                 With neither or both connected, switch to Tailscale.
+  status         Show the state of both without changing anything.
+  -h, --help     Show this help.
+USAGE
+}
+
+die() {
+  printf 'tailflare-switch: %s\n' "$1" >&2
+  exit 1
+}
+
+# The Mac App Store build of Tailscale puts no `tailscale` on PATH; its app
+# binary is the CLI.
+find_clis() {
+  TAILSCALE=$(command -v tailscale) ||
+    TAILSCALE=/Applications/Tailscale.app/Contents/MacOS/Tailscale
+  [ -x "$TAILSCALE" ] || die "Tailscale CLI not found. Is Tailscale installed?"
+  WARP=$(command -v warp-cli) || die "warp-cli not found. Is Cloudflare WARP installed?"
+}
+
+json_field() { # key json
+  plutil -extract "$1" raw -o - - 2>/dev/null <<<"$2"
+}
+
+# Each service has four operations: <name>_state, _active, _connect and
+# _disconnect. State is the CLI's own word, or "unavailable" if it gave none.
+
+# "Offline" is ours: Tailscale says Running a few seconds before its
+# coordination server confirms the connection, and until then the tailnet's
+# hosts and names may not resolve.
+tailscale_state() {
+  local json state
+  json=$("$TAILSCALE" status --json 2>/dev/null)
+  state=$(json_field BackendState "$json") || state=unavailable
+  if [ "$state" = Running ] && [ "$(json_field Self.Online "$json")" != true ]; then
+    state=Offline
+  fi
+  echo "$state"
+}
+tailscale_active() { case $1 in Running | Offline | Starting) ;; *) return 1 ;; esac }
+tailscale_connect() {
+  "$TAILSCALE" up --timeout "${TIMEOUT}s" >/dev/null && wait_for tailscale Running
+}
+tailscale_disconnect() { "$TAILSCALE" down >/dev/null && wait_for tailscale Stopped; }
+
+warp_state() {
+  json_field status "$("$WARP" -j status 2>/dev/null)" || echo unavailable
+}
+warp_active() { case $1 in Connected | Connecting) ;; *) return 1 ;; esac }
+# warp-cli returns before the connection is up, so success is the state, not
+# the exit code.
+warp_connect() { "$WARP" connect >/dev/null && wait_for warp Connected; }
+warp_disconnect() { "$WARP" disconnect >/dev/null && wait_for warp Disconnected; }
+
+wait_for() { # service state
+  local deadline=$((SECONDS + TIMEOUT))
+  until [ "$("$1_state")" = "$2" ]; do
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep 0.3
+  done
+}
+
+label() { case $1 in tailscale) echo Tailscale ;; warp) echo WARP ;; esac }
+
+# A target that cannot connect is refused while the current VPN is still up.
+check_ready() { # service state
+  case $1:$2 in
+    tailscale:Stopped | tailscale:Starting | tailscale:Offline | tailscale:Running) ;;
+    warp:Disconnected | warp:Connecting | warp:Connected) ;;
+    *) die "$(label "$1") is not ready (state: $2). Open its app, check it is running and signed in, then retry. Nothing was changed." ;;
+  esac
+}
+
+switch() { # from to from_state
+  local from=$1 to=$2 from_state=$3
+  echo "Switching to $(label "$to")..."
+
+  # A service that does not answer cannot be confirmed off.
+  [ "$from_state" != unavailable ] ||
+    die "$(label "$from") is not responding. Open its app, then retry. Nothing was changed."
+  "${from}_disconnect" ||
+    die "$(label "$from") did not disconnect (state: $("${from}_state")). $(label "$to") was not started."
+
+  if "${to}_connect"; then
+    echo "Connected: $(label "$to")"
+    return
+  fi
+
+  local failure
+  failure="$(label "$to") did not connect (state: $("${to}_state"))."
+  "${to}_disconnect" || die "$failure It could not be turned off again either."
+  "${from}_active" "$from_state" || die "$failure Neither VPN is connected."
+  "${from}_connect" || die "$failure $(label "$from") could not be restored."
+  die "$failure Back on $(label "$from")."
+}
+
+toggle() {
+  local ts warp
+  ts=$(tailscale_state)
+  warp=$(warp_state)
+  if tailscale_active "$ts" && ! warp_active "$warp"; then
+    check_ready warp "$warp"
+    switch tailscale warp "$ts"
+  else
+    check_ready tailscale "$ts"
+    switch warp tailscale "$warp"
+  fi
+}
+
+[ $# -le 1 ] || { usage >&2; exit 2; }
+case ${1-} in
+  '') find_clis; toggle ;;
+  status)
+    find_clis
+    printf 'Tailscale  %s\nWARP       %s\n' "$(tailscale_state)" "$(warp_state)"
+    ;;
+  -h | --help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac
